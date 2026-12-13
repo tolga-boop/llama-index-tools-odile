@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llama-index-tools-odile"
-version = "0.1.0"
+version = "0.2.0"
 description = "Odile Direct tools for LlamaIndex"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [{name = "Odile Labs", email = "hello@odilelabs.com"}]
-dependencies = ["llama-index-core>=0.12"]
+dependencies = ["llama-index-core>=0.12", "pydantic>=2", "typing-extensions>=4.6"]
 keywords = ["llama-index", "llamaindex", "tool", "mcp", "odile", "business", "phone"]
 
 [project.urls]
@@ -20,3 +20,6 @@ Source = "https://github.com/tolga-boop/llama-index-tools-odile"
 [tool.setuptools.packages.find]
 include = ["llama_index.tools.odile*"]
 namespaces = true
+
+[tool.setuptools.package-data]
+"llama_index.tools.odile" = ["direct-tools.json"]
