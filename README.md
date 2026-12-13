@@ -34,7 +34,8 @@ tools = OdileDirectToolSpec(api_key=direct_api_key).to_tool_list()
 ```
 
 The default list has ten tools. Use `OdileDirectToolSpec(api_key=direct_api_key, profile="direct")` to add
-`open_request`, `get_request`, `claim_request`, `cancel_request` and `check_reply_status`.
+`open_request`, `get_request`, `claim_request`, `cancel_request`, `check_reply_status` and `reach_business`.
+`reach_business` leaves one message in a single call: as a Direct task when the number is on Odile Direct, or by phoning a US or Canadian business line when it is not. Get the person's permission first and reuse `message_id` on a retry.
 Keep customer links and handoff codes private. Cancel only when the customer asks.
 
 `send_to_business` accepts `request_id` with the `book` skill. For a retry, keep the same data and `message_id`.

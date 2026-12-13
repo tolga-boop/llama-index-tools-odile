@@ -18,7 +18,7 @@ SCHEMAS = json.loads(Path(__file__).with_name("direct-tools.json").read_text(enc
 # A catalog refresh must never expand an existing agent's capabilities.
 DEFAULT_TOOLS = ('find_business_agent', 'send_to_business', 'get_replies', 'reply_to_business', 'call_business',
                  'get_call_result', 'answer_call_question', 'get_direct_usage', 'get_direct_payment', 'get_m2m_network')
-DIRECT_TOOLS = ('open_request', 'get_request', 'claim_request', 'cancel_request', 'check_reply_status')
+DIRECT_TOOLS = ('open_request', 'get_request', 'claim_request', 'cancel_request', 'check_reply_status', 'reach_business')
 
 _NOTES = {
     "send_to_business": "When message_id is omitted, a deterministic SHA-256 retry key is made from biz, skill, sorted"
@@ -92,6 +92,22 @@ def _call_schema():
     return create_model("call_business", **fields)
 
 
+@lru_cache(maxsize=1)
+def _reach_schema():
+    # The same care as _call_schema: a string must never become consent, and the hosted limits apply before sending.
+    from pydantic import BeforeValidator, ConfigDict, Field, create_model
+
+    number = Annotated[str, Field(pattern=r"^\+[1-9]\d{6,14}$")]
+    return create_model(
+        "reach_business", __config__=ConfigDict(extra="forbid"),
+        number=(number, ...), need=(Annotated[str, Field(min_length=1, max_length=500)], ...),
+        caller_name=(Annotated[str, Field(min_length=1, max_length=100)], ...), callback_number=(number, ...),
+        on_behalf_consent=(Annotated[Literal[True], BeforeValidator(_explicit_consent)], ...),
+        message_id=(Annotated[str, Field(min_length=1, max_length=160)], ...),
+        business_name=(Annotated[str, Field(min_length=1, max_length=120)] | None, None),
+    )
+
+
 class OdileDirectToolSpec(BaseToolSpec):
     spec_functions = list(DEFAULT_TOOLS)
 
@@ -106,6 +122,8 @@ class OdileDirectToolSpec(BaseToolSpec):
     def get_fn_schema_from_fn_name(self, fn_name, spec_functions=None):
         if fn_name == "call_business":
             return _call_schema()
+        if fn_name == "reach_business":
+            return _reach_schema()
         return super().get_fn_schema_from_fn_name(fn_name, spec_functions)
 
     @_described
@@ -136,6 +154,14 @@ class OdileDirectToolSpec(BaseToolSpec):
         arguments = {k: v for k, v in arguments.items() if v is not None}
         _validate_call(arguments)
         return self.client.call("call_business", arguments)
+
+    @_described
+    def reach_business(self, *, number: str, need: str, caller_name: str, callback_number: str, on_behalf_consent: bool, message_id: str, business_name: str | None = None) -> dict | str:
+        arguments = {"number": number, "need": need, "caller_name": caller_name, "callback_number": callback_number, "on_behalf_consent": on_behalf_consent, "message_id": message_id, "business_name": business_name}
+        arguments = {k: v for k, v in arguments.items() if v is not None}
+        # Like call_business: a direct call still refuses anything but explicit consent; the hosted service checks the rest.
+        _explicit_consent(on_behalf_consent)
+        return self.client.call("reach_business", arguments)
 
     @_described
     def get_call_result(self, *, task_id: str) -> dict | str:

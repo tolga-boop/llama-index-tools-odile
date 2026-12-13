@@ -29,7 +29,9 @@ from llama_index.tools.odile import OdileDirectClient, OdileDirectToolSpec, Odil
 SCHEMAS = json.loads(Path(package.__file__).with_name("direct-tools.json").read_text(encoding="utf-8"))
 DEFAULT = ["find_business_agent", "send_to_business", "get_replies", "reply_to_business", "call_business",
            "get_call_result", "answer_call_question", "get_direct_usage", "get_direct_payment", "get_m2m_network"]
-EXTRA = ["open_request", "get_request", "claim_request", "cancel_request", "check_reply_status"]
+EXTRA = ["open_request", "get_request", "claim_request", "cancel_request", "check_reply_status", "reach_business"]
+REACH = dict(number="+15615550123", need="Please call me about a leaking tap.", caller_name="Ana Diaz",
+             callback_number="+15615550199", on_behalf_consent=True, message_id="reach-8f2")
 BOOK = dict(biz="harbor", skill="book", data={"slot": "noon", "meta": {"z": None, "a": "café"}})
 
 
@@ -137,6 +139,11 @@ class ToolSpecTests(unittest.TestCase):
 
     def test_call_text_states_the_live_rules(self):
         text = OdileDirectToolSpec.call_business.__doc__
+        self.assertIn("signed-in account’s first 3 answered calls are free, up to 180 seconds each", text)
+        self.assertIn("after them, or for a longer call, it needs prepaid credits", text)
+        self.assertIn("permission for this call", text)
+        duration = SCHEMAS["call_business"]["inputSchema"]["properties"]["max_seconds"]
+        self.assertIn("A free call ends within 180 seconds", duration["description"])
         for phrase in ("calls are on by default", "every day, 8:00 to 21:00", "purpose message"):
             self.assertIn(phrase, text)
         for retired in ("human opt-in", "Monday to Friday"):
@@ -235,6 +242,25 @@ class ToolSpecTests(unittest.TestCase):
             with self.subTest(tool=name), self.assertRaises(OdileError) as caught:
                 client.call(name, args)
             self.assertEqual(caught.exception.code, -32602)
+
+    def test_reach_business_is_direct_only_requires_consent_and_sends_one_request(self):
+        client = Recorder()
+        spec = OdileDirectToolSpec(client=client, profile="direct")
+        self.assertNotIn("reach_business", OdileDirectToolSpec(client=Recorder()).spec_functions)
+        self.assertTrue(OdileDirectToolSpec.reach_business.__doc__.startswith(SCHEMAS["reach_business"]["description"]))
+        spec.reach_business(**REACH, business_name="Harbor Plumbing")
+        self.assertEqual(client.sent[-1], ("reach_business", {**REACH, "business_name": "Harbor Plumbing"}))
+        sent = len(client.sent)
+        for consent in (False, "true", 1, None):
+            with self.subTest(consent=consent), self.assertRaises(ValueError):
+                spec.reach_business(**{**REACH, "on_behalf_consent": consent})
+        schema = spec.get_fn_schema_from_fn_name("reach_business")
+        schema.model_validate(REACH)
+        for bad in [{**REACH, "number": "5615550123"}, {**REACH, "need": ""}, {**REACH, "need": "x" * 501}, {**REACH, "on_behalf_consent": "true"},
+                    {**REACH, "skill": "book"}, {k: v for k, v in REACH.items() if k != "message_id"}, {**REACH, "business_name": "x" * 121}]:
+            with self.subTest(bad=sorted(bad)), self.assertRaises(Exception):
+                schema.model_validate(bad)
+        self.assertEqual(len(client.sent), sent)
 
     def test_all_methods_pass_arguments_and_drop_none(self):
         class Client:

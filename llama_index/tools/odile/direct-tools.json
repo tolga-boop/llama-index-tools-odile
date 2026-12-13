@@ -289,7 +289,7 @@
   }
  },
  "call_business": {
-  "description": "Place an outbound phone call to a business on a named person’s behalf, to ask for information or, with purpose message, to leave that person’s message with whoever answers or on the business’s voicemail. Use it when find_business_agent returned not_found for a US or Canadian number; when a Direct card exists use send_to_business. It dials a real number and a call cannot be recalled once placed. Requires direct:tasks, prepaid credits (calls are on by default; a person can switch them off at https://odilelabs.com/developers#voice) and the person’s permission for this call (on_behalf_consent true). Informational calls only: no sales, payments or account access. Calls run every day, 8:00 to 21:00 in the business’s local time; outside that window the request is refused and the error includes next_window. Each account calls a number at most once in 24 hours, a number takes at most five calls a day from all callers, and each account has a daily call cap (50 by default). number and callback_number must be callable US or Canadian E.164 numbers, callback_number being the person’s own, never the business’s. message_id is required: reuse it unchanged on every retry so only one call is placed. A message call reserves 120 seconds unless max_seconds says otherwise, takes no questions, and counts as answered once its message is given to a person or left on voicemail. Returns {task_id, state (queued, completed or failed), status}; read get_call_result for progress and answers. Voice credit costs: get_m2m_network. Example: number='+15615550123', business_name='Harbor Plumbing', caller_name='Ana Diaz', callback_number='+15615550199', need='Do you replace water heaters?', on_behalf_consent=true, message_id='call-8f2'.",
+  "description": "Place an outbound phone call to a business on a named person’s behalf, to ask for information or, with purpose message, to leave that person’s message with whoever answers or on the business’s voicemail. Use it when find_business_agent returned not_found for a US or Canadian number; when a Direct card exists use send_to_business. It dials a real number and a call cannot be recalled once placed. Requires direct:tasks and the person’s permission for this call (on_behalf_consent true). A signed-in account’s first 3 answered calls are free, up to 180 seconds each; after them, or for a longer call, it needs prepaid credits (calls are on by default; a person can switch them off at https://odilelabs.com/developers#voice). Informational calls only: no sales, payments or account access. Calls run every day, 8:00 to 21:00 in the business’s local time; outside that window the request is refused and the error includes next_window. Each account calls a number at most once in 24 hours, a number takes at most five calls a day from all callers, and each account has a daily call cap (50 by default). number and callback_number must be callable US or Canadian E.164 numbers, callback_number being the person’s own, never the business’s. message_id is required: reuse it unchanged on every retry so only one call is placed. A message call reserves 120 seconds unless max_seconds says otherwise, takes no questions, and counts as answered once its message is given to a person or left on voicemail. Returns {task_id, state (queued, completed or failed), status}; read get_call_result for progress and answers. Voice credit costs: get_m2m_network. Example: number='+15615550123', business_name='Harbor Plumbing', caller_name='Ana Diaz', callback_number='+15615550199', need='Do you replace water heaters?', on_behalf_consent=true, message_id='call-8f2'.",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -352,7 +352,7 @@
      "description": "A stable request id; reuse it unchanged on every retry."
     },
     "max_seconds": {
-     "description": "Maximum call duration, from 60 to 600 seconds, subject to available credits.",
+     "description": "Maximum call duration, from 60 to 600 seconds, subject to available credits. A free call ends within 180 seconds.",
      "type": "integer",
      "minimum": 60,
      "maximum": 600
@@ -364,6 +364,62 @@
     "caller_name",
     "callback_number",
     "need",
+    "on_behalf_consent",
+    "message_id"
+   ]
+  }
+ },
+ "reach_business": {
+  "description": "Get one message to a business by its phone number, whichever way reaches it, in a single call. When the number is on Odile Direct the message is delivered as a task (route direct, state delivered). When it is not, and the number is a US or Canadian business line, Odile phones it and leaves the message with whoever answers or on voicemail (route call, state calling; read get_call_result with the returned task_id): that needs business_name and follows every call_business rule, price and limit. Otherwise it returns route none with a reason (not_listed, sign_in_required or calls_unavailable) and what would make the number reachable. Use it instead of find_business_agent plus send_to_business or call_business when all you need is to leave a message; use those tools for bookings, availability or questions. It can contact a real business and a call cannot be recalled. Requires sign-in, direct:tasks and the person’s permission (on_behalf_consent true). message_id is required: reuse it unchanged on every retry so the business is reached once. Returns {route, reached, state, number, business, task_id, status_url, error, detail, next}. Example: number='+15615550123', need='Please call me about a leaking tap.', caller_name='Ana Diaz', callback_number='+15615550199', on_behalf_consent=true, message_id='reach-8f2', business_name='Harbor Plumbing'.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "number": {
+     "type": "string",
+     "pattern": "^\\+[1-9]\\d{6,14}$",
+     "description": "The business’s E.164 phone number, e.g. +15615550123."
+    },
+    "need": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 500,
+     "description": "The message for the business."
+    },
+    "caller_name": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 100,
+     "description": "The named person the message is from."
+    },
+    "callback_number": {
+     "type": "string",
+     "pattern": "^\\+[1-9]\\d{6,14}$",
+     "description": "That person’s own callback number in E.164, never the business’s."
+    },
+    "on_behalf_consent": {
+     "type": "boolean",
+     "const": true,
+     "description": "True only after that person asked for this."
+    },
+    "message_id": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 160,
+     "description": "A stable request id; reuse it unchanged on every retry."
+    },
+    "business_name": {
+     "description": "Who Odile is calling. Needed only when the number is not on Direct.",
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 120
+    }
+   },
+   "required": [
+    "number",
+    "need",
+    "caller_name",
+    "callback_number",
     "on_behalf_consent",
     "message_id"
    ]
