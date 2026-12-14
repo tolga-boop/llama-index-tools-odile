@@ -63,9 +63,12 @@ def _text_documents(text, parts):
     """Locate complete JSON documents at block boundaries, ignoring prose."""
     syntax = json.JSONDecoder(parse_int=str, parse_float=str, parse_constant=str)
     offset = 0
+    covered = -1
     for index, part in enumerate(parts):
         end = offset + len(part)
         offset = end + 1
+        if index <= covered:  # Nested values in a split document are not separate receipts.
+            continue
         candidate = part.removeprefix("\ufeff").lstrip(" \t\r\n")
         if not candidate:
             continue
@@ -88,26 +91,41 @@ def _text_documents(text, parts):
             index += 1
             end += 1 + len(parts[index])
         if not text[stop:end].strip(" \t\r\n"):
+            covered = index
             yield text[start:stop]
 
 
-def _text_value(parts):
+def _check_outcome(detail, confirmed):
+    if not isinstance(detail, dict):
+        return
+    error = detail.get("error")
+    if isinstance(error, str):
+        error = error.strip()
+    if error or any(detail.get(key) is False for key in confirmed):
+        raise _InvalidReceipt(-32603, f"Conflicting MCP result. {_CAUTION}")
+
+
+def _text_value(parts, confirmed=()):
     text = "\n".join(parts)
     parsed = _parse(text.removeprefix("\ufeff"))
     if parsed is not _UNMATCHED:
+        if confirmed:
+            _check_outcome(parsed, confirmed)
         return parsed
     # Prose can surround a receipt spanning several blocks. Never trust the
     # permissive decoder's values, even if the whole reply looks like text.
     try:
         for document in _text_documents(text, parts):
-            if _parse(document) is _UNMATCHED:
+            detail = _parse(document)
+            if detail is _UNMATCHED:
                 break
+            if confirmed:
+                _check_outcome(detail, confirmed)
         else:
             return text
     except RecursionError:
         pass
     raise _InvalidReceipt(-32603, f"Invalid JSON in MCP text. {_CAUTION}")
-
 
 
 def _failure_text(parts, structured):
@@ -139,7 +157,15 @@ def _tool_value(result):
                 raise _InvalidReceipt(-32603, f"Invalid MCP text. {_CAUTION}")
             parts.append(part["text"])
     if not failed:
-        return structured if structured is not _UNMATCHED else _text_value(parts)
+        value = structured if structured is not _UNMATCHED else _text_value(parts)
+        if isinstance(value, dict):
+            confirmed = [key for key in ("booked", "ok", "success") if value.get(key) is True]
+            if confirmed:
+                _check_outcome(value, confirmed)
+                if structured is not _UNMATCHED and parts:
+                    # Keep the structured value only if accompanying JSON agrees.
+                    _text_value(parts, confirmed)
+        return value
 
     # Direct sends refusals as JSON text. Preserve the next step (claim,
     # fallback or payment) even if a conflicting structured success is present.

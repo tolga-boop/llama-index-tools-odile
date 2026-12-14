@@ -109,6 +109,53 @@ class ReceiptTests(unittest.TestCase):
                 with self.subTest(detail=detail, frame=frame), self.assertRaises(OdileError):
                     invoke(encode(frame))
 
+    def test_success_cannot_include_a_refusal_without_is_error(self):
+        for key in ("booked", "ok", "success"):
+            detail = {key: True, "error": "slot_taken"}
+            for frame in (reply(1, detail), text_reply(json.dumps(detail))):
+                for render in (encode, event):
+                    with self.subTest(key=key, frame=frame, render=render):
+                        with self.assertRaisesRegex(OdileError, "before retrying") as caught:
+                            invoke(render(frame))
+                        self.assertEqual(caught.exception.code, -32603)
+
+    def test_error_object_cannot_confirm_a_booking(self):
+        refusal = {"error": {"code": -32000, "message": "slot_taken"}}
+        separate = text_reply(json.dumps(refusal))
+        separate["result"]["structuredContent"] = {"booked": True}
+        for frame in (reply(1, {"booked": True, **refusal}), separate):
+            for render in (encode, event):
+                with self.subTest(frame=frame, render=render), self.assertRaises(OdileError):
+                    invoke(render(frame))
+
+    def test_structured_success_cannot_hide_conflicting_text(self):
+        for parts in (('{"error":"slot_taken","booked":false}',),
+                      ('{"booked":false}',), ('{"error":"slot_taken"}',),
+                      ("Receipt", '\ufeff{"error":', '"slot_taken"}', "End"),
+                      ('{"booked":true}', '{"booked":false}'),
+                      ('{"booked":false,"booked":true}',)):
+            frame = text_reply(*parts)
+            frame["result"].update(isError=False, structuredContent={"booked": True})
+            for render in (encode, event):
+                with self.subTest(parts=parts, render=render):
+                    with self.assertRaisesRegex(OdileError, "before retrying") as caught:
+                        invoke(render(frame))
+                    self.assertEqual(caught.exception.code, -32603)
+                    self.assertNotIn("slot_taken", caught.exception.message)
+
+    def test_success_preserves_notes_and_matching_receipts(self):
+        value = {"booked": True, "reference": "abc"}
+        for parts in (("Your booking is confirmed.",), ('{"booked":true}',),
+                      ("Receipt", '{"booked":', 'true}', "Thank you"),
+                      ('{"error":"  "}',), ('{"error":null}',), ('{"error":false}',), ('{"previous":{"booked":false}}',),
+                      ("History", '{"previous":', '{"booked":false}', '}', "Done"),
+                      ('The example {"booked":false} is not your receipt.',)):
+            frame = text_reply(*parts)
+            frame["result"]["structuredContent"] = value
+            for render in (encode, event):
+                with self.subTest(parts=parts, render=render):
+                    self.assertEqual(invoke(render(frame)), value)
+
     def test_direct_refusals_keep_claim_payment_and_fallback_details(self):
         for detail in ({"error": "not_found", "claim_url": "https://example.test/claim",
                         "voice_fallback": {"available": True}},
@@ -354,6 +401,22 @@ class TransportTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.addCleanup(self.release.set)
         self.client = OdileDirectClient(f"http://127.0.0.1:{server.server_port}/direct", timeout=0.6)
+
+    def test_conflict_ends_stream_before_later_success_without_replay(self):
+        def respond(i):
+            frame = text_reply('{"error":"slot_taken","booked":false}', rpc_id=i)
+            frame["result"]["structuredContent"] = {"booked": True}
+            return (200, {"Content-Type": "text/event-stream"},
+                    event(frame) + event(reply(i, {"booked": True})))
+
+        self.respond = respond
+        args = {"biz": "demo", "skill": "book", "data": {"slot": "noon"}, "message_id": "stable"}
+        with self.assertRaisesRegex(OdileError, "before retrying") as caught:
+            self.client.call("send_to_business", args)
+        self.assertEqual(caught.exception.code, -32603)
+        self.assertEqual(self.paths, [("POST", "/direct")])
+        self.assertEqual(self.requests[0]["params"]["arguments"], args)
+        self.assertFalse(self.release.is_set())
 
     def test_booking_refusal_and_explicit_retry_use_one_key_without_replay(self):
         detail = {"error": "payment_required", "buy_url": "https://example.test/top-up",
