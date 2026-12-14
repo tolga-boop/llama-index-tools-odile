@@ -451,3 +451,39 @@ class TransportTests(unittest.TestCase):
                 self.client.call("test", {})
             self.assertEqual(caught.exception.code, status)
         self.assertEqual(self.paths, [("POST", "/direct")] * 5)
+
+
+class ServerErrorTextTests(unittest.TestCase):
+    """0.2.3: a failed tool call keeps the server's own words in the exception (13 Dec 2026)."""
+
+    def failed(self, *parts, structured=None):
+        result = {"isError": True, "content": [{"type": "text", "text": part} for part in parts]}
+        if structured is not None:
+            result["structuredContent"] = structured
+        return {"jsonrpc": "2.0", "id": 1, "result": result}
+
+    def test_plain_text_error_is_kept(self):
+        text = ("MCP error -32602: Input validation error: Invalid arguments for tool find_business_agent: "
+                "Invalid input: expected string, received undefined at number")
+        with self.assertRaises(OdileError) as caught:
+            invoke(encode(self.failed(text)))
+        self.assertEqual(caught.exception.code, -32603)
+        self.assertIn("expected string, received undefined at number", str(caught.exception))
+        self.assertIn("Check the action status before retrying.", str(caught.exception))
+
+    def test_refusal_that_also_claims_success_keeps_its_text_but_is_still_refused(self):
+        with self.assertRaises(OdileError) as caught:
+            invoke(encode(self.failed('{"error": "slot_taken", "booked": true}')))
+        self.assertIn("slot_taken", str(caught.exception))
+
+    def test_long_or_empty_text(self):
+        with self.assertRaises(OdileError) as caught:
+            invoke(encode(self.failed("x" * 2000)))
+        self.assertLess(len(str(caught.exception)), 600)
+        with self.assertRaises(OdileError) as caught:
+            invoke(encode(self.failed()))
+        self.assertIn("MCP tool failed.", str(caught.exception))
+
+    def test_direct_refusal_is_still_returned_as_a_value(self):
+        detail = invoke(encode(self.failed('{"error": "payment_required", "buy_url": "https://odilelabs.com/developers"}')))
+        self.assertEqual(detail["error"], "payment_required")
