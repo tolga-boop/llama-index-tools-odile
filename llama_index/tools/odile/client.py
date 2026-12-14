@@ -109,44 +109,65 @@ def _text_value(parts):
     raise _InvalidReceipt(-32603, f"Invalid JSON in MCP text. {_CAUTION}")
 
 
+def _tool_value(result):
+    if not isinstance(result, dict) or type(result.get("isError", False)) is not bool:
+        raise _InvalidReceipt(-32603, f"Invalid MCP result. {_CAUTION}")
+    failed = result.get("isError", False)
+    structured = result.get("structuredContent", _UNMATCHED)
+    content = result.get("content", [] if structured is not _UNMATCHED else None)
+    if not isinstance(content, list):
+        raise _InvalidReceipt(-32603, f"Invalid MCP content. {_CAUTION}")
+    parts = []
+    for part in content:
+        if not isinstance(part, dict) or not isinstance(part.get("type"), str):
+            raise _InvalidReceipt(-32603, f"Invalid MCP content. {_CAUTION}")
+        if part["type"] == "text":
+            if not isinstance(part.get("text"), str):
+                raise _InvalidReceipt(-32603, f"Invalid MCP text. {_CAUTION}")
+            parts.append(part["text"])
+    if not failed:
+        return structured if structured is not _UNMATCHED else _text_value(parts)
+
+    # Direct sends refusals as JSON text. Preserve the next step (claim,
+    # fallback or payment) even if a conflicting structured success is present.
+    detail = _text_value(parts) if parts else structured
+    if (not isinstance(detail, dict) or not isinstance(detail.get("error"), str)
+            or not detail["error"].strip() or "task" in detail
+            or any(detail.get(key, False) is not False for key in ("booked", "ok", "success"))):
+        raise _InvalidReceipt(-32603, f"MCP tool failed. {_CAUTION}")
+    return detail
+
+
+def _response_id(frame):
+    if not isinstance(frame, dict) or "method" in frame:
+        return _UNMATCHED
+    # True compares equal to 1. Only integer IDs can match our requests.
+    ident = frame.get("id", _UNMATCHED)
+    return ident if type(ident) is int or ident is None else _UNMATCHED
+
+
 def _reply(body, rpc_id, failure):
-    frames = body if isinstance(body, list) else [body]
-    if len(frames) > 1:
-        matches = sum(1 for f in frames if isinstance(f, dict) and f.get("jsonrpc") == "2.0"
-                      and "method" not in f and type(f.get("id")) is int and f["id"] == rpc_id)
-        if matches > 1:
-            raise _InvalidReceipt(failure or -32603, f"Ambiguous JSON-RPC batch. {_CAUTION}")
-    for frame in frames:
-        if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0" or "method" in frame:
+    # Check the whole batch before trusting a success that could be contradicted.
+    if isinstance(body, list) and sum(_response_id(frame) == rpc_id for frame in body) > 1:
+        raise _InvalidReceipt(failure or -32603, f"Ambiguous JSON-RPC batch. {_CAUTION}")
+    for frame in body if isinstance(body, list) else [body]:
+        ident = _response_id(frame)
+        # Null IDs are diagnostics only when the HTTP request failed.
+        if ident != rpc_id and not (failure and ident is None):
             continue
-        # JSON true compares equal to 1 in Python. A gateway can return a
-        # null id only as a diagnostic when it rejects the entire request.
-        ident = frame.get("id", _UNMATCHED)
-        matches = type(ident) is int and ident == rpc_id
-        if not matches and not (failure and ident is None):
-            continue
+        # A malformed response for this request is terminal. Never skip it
+        # to accept a later success on the same stream.
+        if frame.get("jsonrpc") != "2.0":
+            raise _InvalidReceipt(failure or -32603, f"Invalid JSON-RPC response. {_CAUTION}")
         if "error" in frame:
             error = frame["error"]
             if ("result" not in frame and isinstance(error, dict)
                     and type(error.get("code")) is int and isinstance(error.get("message"), str)):
                 raise OdileError(failure or error["code"], error["message"])
-            continue
-        result = frame.get("result")
-        if failure or not isinstance(result, dict):
-            continue
-        if "structuredContent" in result:
-            return result["structuredContent"]
-        if not isinstance(result.get("content"), list):
-            continue
-        parts = []
-        for part in result["content"]:
-            if not isinstance(part, dict) or not isinstance(part.get("type"), str):
-                raise OdileError(-32603, f"Invalid MCP content. {_CAUTION}")
-            if part["type"] == "text":
-                if not isinstance(part.get("text"), str):
-                    raise OdileError(-32603, f"Invalid MCP text. {_CAUTION}")
-                parts.append(part["text"])
-        return _text_value(parts)
+            raise _InvalidReceipt(failure or -32603, f"Invalid JSON-RPC error. {_CAUTION}")
+        if failure:
+            raise OdileError(failure, f"HTTP {failure}. {_CAUTION}")
+        return _tool_value(frame.get("result"))
     return _UNMATCHED
 
 
@@ -194,14 +215,14 @@ def _events(chunks):
     data = bytearray()
     for line in _lines(chunks):
         if not line:
-            if data:
+            if data.strip():
                 yield _parse(data)
-                data.clear()
+            data.clear()
         elif line == b"data" or line.startswith(b"data:"):
             data.extend(line[5:].removeprefix(b" "))
             data.append(10)
     # Only a clean EOF can finish an unterminated final event.
-    if data:
+    if data.strip():
         yield _parse(data)
 
 
@@ -213,6 +234,8 @@ def _read_reply(stream, status, media_type, rpc_id, deadline):
     try:
         if media_type == "text/event-stream":
             for frame in _events(chunks):
+                if frame is _UNMATCHED:
+                    raise _InvalidReceipt(failure or -32603, f"Invalid JSON in MCP event. {_CAUTION}")
                 value = _reply(frame, rpc_id, failure)
                 if value is not _UNMATCHED:
                     return value
@@ -237,10 +260,24 @@ def _read_reply(stream, status, media_type, rpc_id, deadline):
     raise _InvalidReceipt(-32603, f"No matching JSON-RPC reply. {_CAUTION}")
 
 
+def _contact_arguments(arguments):
+    """Check the same fields we serialize, even for dict subclasses."""
+    if not isinstance(arguments, dict):
+        raise OdileError(-32602, "Provide contact arguments.")
+    fields = dict.copy(arguments)
+    if fields.get("on_behalf_consent") is not True:
+        raise OdileError(-32602, "Explicit consent is required to contact a business.")
+    key = fields.get("message_id")
+    # The hosted JavaScript tools limit IDs to 160 UTF-16 units and trim BOM as whitespace.
+    if (not isinstance(key, str) or len(key) > 160 or not key.replace("\ufeff", "").strip()
+            or len(key.encode("utf-16-le", "surrogatepass")) > 320):
+        raise OdileError(-32602, "Provide a stable message_id of 1 to 160 characters.")
+    return fields
+
+
 def _validate_call(arguments):
     """Check the real-call boundaries even when the caller bypasses tool schemas."""
-    if arguments.get("on_behalf_consent") is not True:
-        raise OdileError(-32602, "Explicit consent is required to call a business.")
+    arguments = _contact_arguments(arguments)
     purpose = arguments.get("purpose", "information")
     if not isinstance(purpose, str) or purpose not in ("information", "message"):
         raise OdileError(-32602, "Use information or message for purpose.")
@@ -255,9 +292,7 @@ def _validate_call(arguments):
         if (not isinstance(questions, list) or len(questions) > 5
                 or any(not isinstance(q, str) or not 1 <= len(q) <= 200 for q in questions)):
             raise OdileError(-32602, "Use up to five questions of 1 to 200 characters each.")
-    key = arguments.get("message_id")
-    if not isinstance(key, str) or not key.strip() or len(key) > 160:
-        raise OdileError(-32602, "Provide a stable message_id of 1 to 160 characters.")
+    return arguments
 
 
 def _validate_send(arguments):
@@ -300,7 +335,9 @@ class OdileDirectClient:
 
     def call(self, tool, arguments):
         if tool == "call_business":
-            _validate_call(arguments)
+            arguments = _validate_call(arguments)
+        elif tool == "reach_business":
+            arguments = _contact_arguments(arguments)
         if tool == "send_to_business":
             _validate_send(arguments)
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}

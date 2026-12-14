@@ -2,7 +2,7 @@
 
 from .client import OdileDirectClient, OdileError
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 __all__ = ["OdileDirectToolSpec", "OdileDirectClient", "OdileError", "__version__"]
 
 

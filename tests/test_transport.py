@@ -33,6 +33,96 @@ def invoke(data, status=200):
 
 
 class ReceiptTests(unittest.TestCase):
+    def test_contact_requires_literal_consent_and_a_nonblank_retry_key_before_fetch(self):
+        fetch = MagicMock(return_value=(200, encode(reply())))
+        client = OdileDirectClient(fetch=fetch)
+
+        class MisleadingInputs(dict):
+            def get(self, key, default=None):
+                return True if key == "on_behalf_consent" else super().get(key, default)
+
+        invalid = [None, [], {}, {"message_id": "r"}, {"on_behalf_consent": True},
+                   MisleadingInputs(message_id="r", on_behalf_consent=False)]
+        invalid += [{"message_id": "r", "on_behalf_consent": value}
+                    for value in (None, False, "true", 1, [True])]
+        invalid += [{"on_behalf_consent": True, "message_id": key}
+                    for key in (None, 1, False, "", " \t\n", " \ufeff", "x" * 161, "🌐" * 81)]
+        for name in ("call_business", "reach_business"):
+            for arguments in invalid:
+                with self.subTest(name=name, arguments=arguments):
+                    with self.assertRaises(OdileError) as caught:
+                        client.call(name, arguments)
+                    self.assertEqual(caught.exception.code, -32602)
+        fetch.assert_not_called()
+
+    def test_contact_preserves_the_supplied_key_and_sends_once_per_invocation(self):
+        sent = []
+
+        def fetch(request):
+            sent.append(json.loads(request.data))
+            return 200, encode(reply(len(sent)))
+
+        client = OdileDirectClient(fetch=fetch)
+        expected = []
+        for name in ("call_business", "reach_business"):
+            for key in ("r", "a" * 160, "🌐" * 80):
+                arguments = {"number": "+15615550100", "business_name": "Fixture", "need": "Test",
+                             "caller_name": "Pat", "callback_number": "+15615550199",
+                             "on_behalf_consent": True, "message_id": key}
+                expected.append({"name": name, "arguments": dict(arguments)})
+                self.assertEqual(client.call(name, arguments), "café")
+        self.assertEqual([r["params"] for r in sent], expected)
+
+    def test_matching_malformed_response_stops_before_later_success(self):
+        for bad in ({"error": {}, "result": {}}, {"result": None}, {"error": None},
+                    {"result": {"content": "bad"}}, {"result": {}},
+                    {"jsonrpc": "1.0", "result": {}}, {"error": {"code": False, "message": "no"}}):
+            frame = {"jsonrpc": "2.0", "id": 1, **bad}
+            with self.subTest(bad=bad), self.assertRaisesRegex(OdileError, "before retrying"):
+                invoke(event(frame) + event(reply(1, {"booked": True})))
+
+    def test_nonempty_unparseable_event_cannot_be_overridden(self):
+        for raw in (b'{"jsonrpc":"2.0","id":1,"result":null,"result":{}}', b'{"id":1,', b'\xff'):
+            with self.subTest(raw=raw), self.assertRaisesRegex(OdileError, "before retrying"):
+                invoke(b"data: " + raw + b"\n\n" + event(reply(1, {"booked": True})))
+        self.assertEqual(invoke(b"data:  \t\r\n\r\n" + event(reply())), "café")
+
+    def test_tool_error_never_returns_a_success_or_non_boolean_flag(self):
+        for render in (encode, event):
+            for flag in (True, "false", 0, None):
+                for frame in (reply(1, {"booked": True}), text_reply('{"booked":true}')):
+                    frame["result"]["isError"] = flag
+                    with self.subTest(flag=flag, frame=frame, render=render):
+                        with self.assertRaisesRegex(OdileError, "before retrying") as caught:
+                            invoke(render(frame))
+                        self.assertEqual(caught.exception.code, -32603)
+            valid = reply(1, {"booked": True})
+            valid["result"]["isError"] = False
+            self.assertEqual(invoke(render(valid)), {"booked": True})
+
+    def test_refusal_cannot_also_confirm_a_booking(self):
+        for detail in ({"error": " "}, {"error": "refused", "booked": True},
+                       {"error": "refused", "ok": True}, {"error": "refused", "success": True},
+                       {"error": "refused", "task": {"status": {"state": "completed"}}}):
+            for frame in (text_reply(json.dumps(detail)), reply(1, detail)):
+                frame["result"]["isError"] = True
+                with self.subTest(detail=detail, frame=frame), self.assertRaises(OdileError):
+                    invoke(encode(frame))
+
+    def test_direct_refusals_keep_claim_payment_and_fallback_details(self):
+        for detail in ({"error": "not_found", "claim_url": "https://example.test/claim",
+                        "voice_fallback": {"available": True}},
+                       {"error": "payment_required", "payment_required": {"booked": False}},
+                       {"error": "payment_required", "payment": {"status": "pending"}}):
+            text = text_reply(json.dumps(detail))
+            text["result"].update(isError=True, structuredContent={"booked": True})
+            structured = reply(1, detail)
+            structured["result"]["isError"] = True
+            for frame in (text, structured):
+                for render in (encode, event):
+                    with self.subTest(frame=frame, render=render):
+                        self.assertEqual(invoke(render(frame)), detail)
+
     def test_stale_reply_cannot_complete_a_retry(self):
         requests = []
 
@@ -63,13 +153,6 @@ class ReceiptTests(unittest.TestCase):
         for render in (encode, event):
             with self.subTest(render=render), self.assertRaises(OdileError):
                 invoke(render(batch))
-
-    def test_unconfirmed_business_call_never_reaches_fetch(self):
-        client = OdileDirectClient(fetch=lambda _: self.fail("invalid retry ID was sent"))
-        for key in (None, 17, "", "   ", "x" * 161):
-            with self.subTest(key=key), self.assertRaises(OdileError) as caught:
-                client.call("call_business", {"message_id": key, "on_behalf_consent": True})
-            self.assertEqual(caught.exception.code, -32602)
 
     def test_json_batch_and_sse_skip_unrelated_frames(self):
         frames = [reply(8, "other"), {**reply(), "method": "ping"},
@@ -271,6 +354,31 @@ class TransportTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.addCleanup(self.release.set)
         self.client = OdileDirectClient(f"http://127.0.0.1:{server.server_port}/direct", timeout=0.6)
+
+    def test_booking_refusal_and_explicit_retry_use_one_key_without_replay(self):
+        detail = {"error": "payment_required", "buy_url": "https://example.test/top-up",
+                  "message": "Top up and retry with the same message_id."}
+
+        def respond(i):
+            frame = text_reply(json.dumps(detail), rpc_id=i)
+            frame["result"]["isError"] = True
+            if i == 1:
+                frame["result"]["structuredContent"] = {"booked": True}
+            else:
+                frame["result"] = None
+            return (200, {"Content-Type": "text/event-stream"},
+                    event(frame) + event(reply(i, {"booked": True})))
+
+        self.respond = respond
+        args = {"biz": "demo", "skill": "book", "data": {"slot": "noon"}, "message_id": "stable"}
+        self.assertEqual(self.client.call("send_to_business", args), detail)
+        self.assertEqual(self.paths, [("POST", "/direct")])
+        with self.assertRaisesRegex(OdileError, "before retrying"):
+            self.client.call("send_to_business", args)
+        self.assertEqual(self.paths, [("POST", "/direct")] * 2)
+        self.assertEqual([r["id"] for r in self.requests], [1, 2])
+        self.assertEqual([r["params"]["arguments"] for r in self.requests], [args, args])
+        self.assertFalse(self.release.is_set())
 
     def test_held_open_booking_retries_keep_one_key_and_distinct_rpc_ids(self):
         from llama_index.tools.odile import OdileDirectToolSpec
